@@ -9,9 +9,13 @@ import java.nio.charset.Charset;
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Properties;
+import java.util.Set;
 import java.util.SortedMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import javax.swing.JOptionPane;
 import javax.xml.bind.JAXBContext;
@@ -52,10 +56,10 @@ import iso.std.iso._20022.tech.xsd.camt_054_001.EntryTransaction2;
 import iso.std.iso._20022.tech.xsd.camt_054_001.GenericAccountIdentification1;
 import iso.std.iso._20022.tech.xsd.camt_054_001.PartyIdentification32;
 import iso.std.iso._20022.tech.xsd.camt_054_001.ProprietaryReference1;
+import iso.std.iso._20022.tech.xsd.camt_054_001.ReferredDocumentInformation3;
 import iso.std.iso._20022.tech.xsd.camt_054_001.ReportEntry2;
 import iso.std.iso._20022.tech.xsd.camt_054_001.StructuredRemittanceInformation7;
 import iso.std.iso._20022.tech.xsd.camt_054_001.TransactionParty2;
-import iso.std.iso._20022.tech.xsd.camt_054_001.TransactionReferences2;
 
 /**
  * Reads CAMT-54 (camt.054.001.02) files with incoming payments.
@@ -78,6 +82,8 @@ public class CAMT54PaymentFactory {
 	private DateAndDateTimeChoice dte;
 	private boolean realtimeEntry;
 	private int skippedExisting = 0;
+	/** Orders that got a prepayment earlier in this file */
+	private Set<Integer> prepaidOrders = new HashSet<Integer>();
 
 	private File f;
 
@@ -510,6 +516,7 @@ public class CAMT54PaymentFactory {
 		if (props!=null && props.containsKey(Iso20022PaymentFactory.PROP_RECEIVABLES_ONLY) && props.get(Iso20022PaymentFactory.PROP_RECEIVABLES_ONLY)!=null) {
 			receivablesOnly = true;
 		}
+		prepaidOrders.clear();
 
 
 		// Get BankToCustomerStatement (can be many accounts)
@@ -597,48 +604,355 @@ public class CAMT54PaymentFactory {
 	}
 
 	/**
-	 * Sets the invoice reference in the PaymentExtendedRecord from EntryTransaction.
-	 *
-	 * If OCR the paymentReferenceField is used, otherwise invoiceNo.
-	 *
-	 * @param rec
-	 * @param ee
+	 * How the reference of one transaction was resolved.
 	 */
-	private void setInvoiceReferenceFromTransaction(PaymentExtendedRecord rec, EntryTransaction2 ee) {
+	private static class Resolution {
+		/** Our invoice number, or a structured reference we could not match */
+		String invoiceNo;
+		/** Our order number */
+		String orderNo;
+		/**
+		 * Creditor reference (SCOR) kept as the payment reference. Only for
+		 * references of our own: PaymentFactory takes a second record with
+		 * the same payment reference for the same payment.
+		 */
+		String paymentReference;
+		/** Nothing of ours to match on - kept out of the dry-run ratio */
+		boolean noMatchExpected;
+		/** Payment of a whole sales order that is not invoiced yet: completed on the order */
+		boolean prepaidOrder;
+		/** The sales invoice the reference identifies */
+		MInvoice invoice;
+		/** The payer, when known although no single invoice is */
+		MBPartner bpartner;
+		/** Invoices to split the transaction over, one record each */
+		List<MInvoice> split;
+		/** Payment description; null = the reference itself */
+		String description;
+		/** How the reference was found, for the log */
+		String how;
+	}
 
-		TransactionReferences2 tr2 = ee.getRefs();
+	/** Longest remittance text copied to the payment description */
+	private static final int MAX_DESCRIPTION_LENGTH = 140;
 
-		// Get our invoice no
-		String ourRef = tr2!=null ? tr2.getEndToEndId() : null;
-		ProprietaryReference1 theirRef1 = tr2!=null ? tr2.getPrtry() : null;
-		if (theirRef1!=null) {
-			String theirRef = theirRef1.getRef();
-			rec.setBpInvoiceNo(theirRef);
-		}
+	/** A number inside free text that can be one of our document numbers */
+	private static final Pattern DIGIT_RUN = Pattern.compile("(?<![0-9])[0-9]{6,20}(?![0-9])");
 
-		if (ourRef==null) {
-			// Look in structured remittance information. Walk ALL blocks until
-			// a usable reference is found - SEB sends junk in some of them
-			// ("REF MISSING", comma-doubled numbers) with the real reference
-			// in a later block or in AddtlRmtInf. Transactions paying several
-			// invoices are split before this method is called (see
-			// splittableRemittance).
-			if (ee.getRmtInf()!=null) {
-				for (StructuredRemittanceInformation7 r : ee.getRmtInf().getStrd()) {
-					String ref = extractReference(r);
-					if (ref!=null) {
-						if (isOCRReference(r)) {
-							rec.setPaymentReference(ref);
-						}
-						rec.setInvoiceNo(ref);
-						break;
-					}
-				}
+	/**
+	 * True when the EndToEndId of the transaction is a reference of our own.
+	 * That holds for Swish (our order number) and for everything that is not
+	 * an incoming payment. For other incoming payments EndToEndId is the
+	 * PAYER's reference: SEB passes it on since the 2026 payment
+	 * infrastructure change ("NOTPROVIDED", the payer's voucher number and
+	 * so on), and our invoice number is in the remittance information.
+	 */
+	private boolean hasOwnEndToEndId(EntryTransaction2 ee) {
+		if (ee.getRefs()==null || ee.getRefs().getEndToEndId()==null) return false;
+		return realtimeEntry || !CreditDebitCode.CRDT.equals(crDbCode);
+	}
+
+	/**
+	 * Works out what a transaction pays.
+	 *
+	 * Our own EndToEndId (see hasOwnEndToEndId) is taken as it is. For
+	 * every other incoming payment the remittance information decides, in
+	 * this order:
+	 *
+	 * 1. a structured reference that is one of our sales invoices,
+	 * 2. our invoice numbers anywhere in the remittance information,
+	 *    including the unstructured lines - a single invoice, or several
+	 *    plain invoices whose totals add up to the paid amount (split into
+	 *    one record each),
+	 * 3. a sales order with that number and exactly the paid amount (a
+	 *    prepaid order, see setPrepaidOrder),
+	 * 4. the payer's EndToEndId, but only as an invoice or order of exactly
+	 *    the paid amount,
+	 * 5. the first structured reference as it stands. PaymentFactory looks
+	 *    it up without the sales filter, which is how a vendor paying out
+	 *    one of our purchase credit memos is matched.
+	 *
+	 * A number only counts as ours when exactly one document carries it.
+	 */
+	private Resolution resolveReference(EntryTransaction2 ee) {
+
+		Resolution res = new Resolution();
+		String e2e = ee.getRefs()!=null ? ee.getRefs().getEndToEndId() : null;
+
+		// Structured references in file order. SEB sends junk in some blocks
+		// ("REF MISSING", comma-doubled numbers) with the real reference in
+		// a later block or in AddtlRmtInf. Transactions paying several
+		// invoices with an amount per block are split before this method is
+		// called (see splittableRemittance).
+		List<String> structured = new ArrayList<String>();
+		List<String> creditorRefs = new ArrayList<String>();
+		if (ee.getRmtInf()!=null) {
+			for (StructuredRemittanceInformation7 r : ee.getRmtInf().getStrd()) {
+				String ref = extractReference(r);
+				if (ref==null) continue;
+				structured.add(ref);
+				if (isOCRReference(r)) creditorRefs.add(ref);
 			}
-		} else {
-			rec.setInvoiceNo(ourRef);
 		}
 
+		if (hasOwnEndToEndId(ee) || !CreditDebitCode.CRDT.equals(crDbCode)) {
+			// Swish: the number is set as order number as well, which lets
+			// the fallback matching in PaymentFactory find the invoice
+			// through the order.
+			if (e2e!=null) {
+				res.invoiceNo = e2e;
+				res.orderNo = e2e;
+				res.how = "EndToEndId";
+			} else if (!structured.isEmpty()) {
+				res.invoiceNo = structured.get(0);
+				if (creditorRefs.contains(res.invoiceNo)) res.paymentReference = res.invoiceNo;
+				res.how = "structured reference";
+			} else {
+				res.how = "no reference";
+			}
+			res.noMatchExpected = !isUsableReference(res.invoiceNo);
+			res.invoice = findSalesInvoice(res.invoiceNo);
+			return res;
+		}
+
+		BigDecimal amount = null;
+		if (ee.getAmtDtls()!=null && ee.getAmtDtls().getTxAmt()!=null
+				&& ee.getAmtDtls().getTxAmt().getAmt()!=null) {
+			amount = ee.getAmtDtls().getTxAmt().getAmt().getValue();
+		}
+		List<String> texts = remittanceTexts(ee);
+		String text = joinTexts(texts);
+
+		// From here on the reference is the payer's choice and is not kept
+		// as the payment reference. A customer who pays the same invoice or
+		// order number twice has made two payments: with a payment reference
+		// PaymentFactory would take the second one for the first (same
+		// amount) or stop reading the file (another amount).
+		for (String ref : structured) {
+			MInvoice invoice = findSalesInvoice(ref);
+			if (invoice!=null) {
+				res.invoiceNo = ref;
+				res.invoice = invoice;
+				res.how = "structured reference";
+				return res;
+			}
+		}
+
+		// Our invoice numbers anywhere in the remittance information
+		List<String> runs = digitRuns(texts);
+		List<MInvoice> found = new ArrayList<MInvoice>();
+		for (String run : runs) {
+			MInvoice invoice = findSalesInvoice(run);
+			if (invoice!=null) found.add(invoice);
+		}
+		if (found.size()==1) {
+			res.invoice = found.get(0);
+			res.invoiceNo = res.invoice.getDocumentNo();
+			res.description = text;
+			res.how = "invoice number in the remittance text";
+			return res;
+		}
+		if (found.size()>1) {
+			boolean plainInvoices = true;
+			boolean samePayer = true;
+			BigDecimal total = BigDecimal.ZERO;
+			for (MInvoice invoice : found) {
+				if (!isPlainInvoice(invoice)) plainInvoices = false;
+				if (invoice.getC_BPartner_ID()!=found.get(0).getC_BPartner_ID()) samePayer = false;
+				total = total.add(invoice.getGrandTotal());
+			}
+			if (plainInvoices && amount!=null && total.compareTo(amount)==0) {
+				res.split = found;
+				res.how = "invoice numbers in the remittance text, split on the invoice totals";
+				return res;
+			}
+			// Invoices netted against credit memos, part payments of several
+			// invoices: which invoice gets what is for a human to decide.
+			res.noMatchExpected = true;
+			res.description = text;
+			if (samePayer) {
+				res.bpartner = new MBPartner(Env.getCtx(), found.get(0).getC_BPartner_ID(), trxName);
+			}
+			res.how = found.size() + " invoice numbers in the remittance text, totals differ from the amount";
+			return res;
+		}
+
+		// A prepaid order
+		List<String> candidates = new ArrayList<String>(structured);
+		for (String run : runs) {
+			if (!candidates.contains(run)) candidates.add(run);
+		}
+		for (String candidate : candidates) {
+			MOrder order = findOrderWithTotal(candidate, amount);
+			if (order!=null) {
+				res.orderNo = candidate;
+				setPrepaidOrder(res, order);
+				res.description = text;
+				res.how = "sales order with the paid amount";
+				return res;
+			}
+		}
+
+		// The EndToEndId of the payer, only with an exact amount
+		if (isUsableReference(e2e) && amount!=null) {
+			MInvoice invoice = findSalesInvoice(e2e);
+			if (invoice!=null && invoice.getGrandTotal().compareTo(amount)==0) {
+				res.invoiceNo = e2e;
+				res.invoice = invoice;
+				res.description = text;
+				res.how = "EndToEndId, invoice with the paid amount";
+				return res;
+			}
+			MOrder order = findOrderWithTotal(e2e, amount);
+			if (order!=null) {
+				res.orderNo = e2e;
+				setPrepaidOrder(res, order);
+				res.description = text;
+				res.how = "EndToEndId, sales order with the paid amount";
+				return res;
+			}
+		}
+
+		// Nothing of ours. Keep what the payer wrote readable on the draft.
+		List<String> all = new ArrayList<String>();
+		if (e2e!=null && !"NOTPROVIDED".equalsIgnoreCase(e2e.trim())) all.add(e2e);
+		all.addAll(texts);
+		res.description = joinTexts(all);
+		if (!structured.isEmpty()) {
+			res.invoiceNo = structured.get(0);
+			res.how = "structured reference, not a sales invoice";
+		} else {
+			res.noMatchExpected = true;
+			res.how = "no reference of ours";
+		}
+		return res;
+	}
+
+	/**
+	 * Every piece of remittance information of a transaction in file order:
+	 * creditor reference, document numbers and additional information of
+	 * each structured block, then the unstructured lines. The UETR tracking
+	 * line of the bank is left out (its digit groups are not references).
+	 */
+	private List<String> remittanceTexts(EntryTransaction2 ee) {
+		List<String> texts = new ArrayList<String>();
+		if (ee.getRmtInf()==null) return texts;
+		for (StructuredRemittanceInformation7 r : ee.getRmtInf().getStrd()) {
+			if (r.getCdtrRefInf()!=null && r.getCdtrRefInf().getRef()!=null) {
+				texts.add(r.getCdtrRefInf().getRef());
+			}
+			for (ReferredDocumentInformation3 doc : r.getRfrdDocInf()) {
+				if (doc.getNb()!=null) texts.add(doc.getNb());
+			}
+			for (String addtl : r.getAddtlRmtInf()) {
+				if (addtl!=null && !addtl.trim().startsWith("UETR/")) texts.add(addtl);
+			}
+		}
+		for (String ustrd : ee.getRmtInf().getUstrd()) {
+			if (ustrd!=null) texts.add(ustrd);
+		}
+		return texts;
+	}
+
+	private String joinTexts(List<String> texts) {
+		StringBuilder sb = new StringBuilder();
+		for (String text : texts) {
+			text = text.trim();
+			if (text.length()==0) continue;
+			if (sb.length()>0) sb.append(" ");
+			sb.append(text);
+		}
+		return sb.length()>MAX_DESCRIPTION_LENGTH ? sb.substring(0, MAX_DESCRIPTION_LENGTH) : sb.toString();
+	}
+
+	/**
+	 * The distinct numbers of 6 to 20 digits in the texts, in order of
+	 * appearance ("Account witNo.9279677/2026-11-05" gives 9279677).
+	 */
+	private List<String> digitRuns(List<String> texts) {
+		List<String> runs = new ArrayList<String>();
+		for (String text : texts) {
+			Matcher m = DIGIT_RUN.matcher(text);
+			while (m.find()) {
+				if (!runs.contains(m.group())) runs.add(m.group());
+			}
+		}
+		return runs;
+	}
+
+	/**
+	 * The sales invoice with this document number; null when there is none
+	 * or when the number is not unique.
+	 */
+	private MInvoice findSalesInvoice(String documentNo) {
+		if (documentNo==null) return null;
+		List<MInvoice> invoices = new Query(Env.getCtx(), MInvoice.Table_Name,
+				"AD_Client_ID=? AND DocumentNo=? AND IsSoTrx='Y'", trxName)
+				.setParameters(new Object[] { Env.getAD_Client_ID(Env.getCtx()), documentNo })
+				.list();
+		if (invoices.size()>1) {
+			paymentFactory.getLogger().warning("Invoice number " + documentNo
+					+ " is used by " + invoices.size() + " sales invoices and can't be matched.");
+			return null;
+		}
+		return invoices.isEmpty() ? null : invoices.get(0);
+	}
+
+	/** True for an ordinary sales invoice (not a credit memo). */
+	private boolean isPlainInvoice(MInvoice invoice) {
+		int docTypeId = invoice.getC_DocType_ID()!=0 ? invoice.getC_DocType_ID() : invoice.getC_DocTypeTarget_ID();
+		return MDocType.DOCBASETYPE_ARInvoice.equals(MDocType.get(Env.getCtx(), docTypeId).getDocBaseType());
+	}
+
+	/**
+	 * The order with this document number when exactly one order has it and
+	 * it is a sales order, not voided, with exactly this grand total; null
+	 * otherwise.
+	 */
+	private MOrder findOrderWithTotal(String documentNo, BigDecimal amount) {
+		if (documentNo==null || amount==null) return null;
+		List<MOrder> orders = new Query(Env.getCtx(), MOrder.Table_Name,
+				"AD_Client_ID=? AND DocumentNo=?", trxName)
+				.setParameters(new Object[] { Env.getAD_Client_ID(Env.getCtx()), documentNo })
+				.list();
+		if (orders.size()!=1) return null;
+		MOrder order = orders.get(0);
+		if (!order.isSOTrx()) return null;
+		if (DocAction.STATUS_Voided.equals(order.getDocStatus())
+				|| DocAction.STATUS_Reversed.equals(order.getDocStatus())) return null;
+		return order.getGrandTotal().compareTo(amount)==0 ? order : null;
+	}
+
+	/**
+	 * Decides what happens with the payment of a whole sales order that has
+	 * no invoice to match. The money is in, so the payment is completed on
+	 * the order, the way a prepayment is entered by hand; it is allocated
+	 * when the order is invoiced. That holds for the first payment of an
+	 * order nothing is invoiced on. Anything else can be a double payment
+	 * and stays a draft, kept out of the dry-run ratio.
+	 */
+	private void setPrepaidOrder(Resolution res, MOrder order) {
+		res.prepaidOrder = isUnpaidAndNotInvoiced(order);
+		res.noMatchExpected = !res.prepaidOrder;
+		if (res.prepaidOrder) prepaidOrders.add(order.get_ID());
+	}
+
+	/**
+	 * True when nothing is invoiced on the order and no payment is
+	 * registered on it, in the database or earlier in this file.
+	 */
+	private boolean isUnpaidAndNotInvoiced(MOrder order) {
+		// Completing a payment on an order that waits for its payment
+		// processes that order (MPayment.completeIt).
+		if (DocAction.STATUS_WaitingPayment.equals(order.getDocStatus())) return false;
+		if (prepaidOrders.contains(order.get_ID())) return false;
+		Object[] params = new Object[] { order.get_ID() };
+		if (new Query(Env.getCtx(), MInvoice.Table_Name,
+				"C_Order_ID=? AND DocStatus NOT IN ('VO','RE')", trxName)
+				.setParameters(params).match()) return false;
+		return !new Query(Env.getCtx(), MPayment.Table_Name,
+				"C_Order_ID=? AND DocStatus NOT IN ('VO','RE')", trxName)
+				.setParameters(params).match();
 	}
 
 	/**
@@ -703,18 +1017,38 @@ public class CAMT54PaymentFactory {
 		// One transfer can pay several invoices, each structured remittance
 		// block carrying its own reference and amount. Split into one payment
 		// record per invoice when every block has both and the amounts sum
-		// exactly to the transaction amount; anything else is handled as a
-		// single record.
+		// exactly to the transaction amount; anything else is resolved as a
+		// whole (and may still be split on the invoice totals).
 		List<StructuredRemittanceInformation7> parts = splittableRemittance(ee);
 		if (parts != null) {
 			for (StructuredRemittanceInformation7 r : parts) {
-				processTransactionPart(ee, extractReference(r), isOCRReference(r),
-						r.getRfrdDocAmt().getRmtdAmt().getValue());
+				Resolution part = new Resolution();
+				part.invoiceNo = extractReference(r);
+				// Not for incoming payments: the payer's reference, see
+				// resolveReference.
+				if (isOCRReference(r) && (realtimeEntry || !CreditDebitCode.CRDT.equals(crDbCode))) {
+					part.paymentReference = part.invoiceNo;
+				}
+				part.invoice = findSalesInvoice(part.invoiceNo);
+				part.how = "structured remittance with amounts, split";
+				processTransactionPart(ee, part, r.getRfrdDocAmt().getRmtdAmt().getValue());
 			}
 			return;
 		}
 
-		processTransactionPart(ee, null, false, null);
+		Resolution res = resolveReference(ee);
+		if (res.split != null) {
+			for (MInvoice invoice : res.split) {
+				Resolution part = new Resolution();
+				part.invoiceNo = invoice.getDocumentNo();
+				part.invoice = invoice;
+				part.how = res.how;
+				processTransactionPart(ee, part, invoice.getGrandTotal());
+			}
+			return;
+		}
+
+		processTransactionPart(ee, res, null);
 
 	}
 
@@ -727,7 +1061,7 @@ public class CAMT54PaymentFactory {
 	 */
 	private List<StructuredRemittanceInformation7> splittableRemittance(EntryTransaction2 ee) {
 
-		if (ee.getRefs()!=null && ee.getRefs().getEndToEndId()!=null) return null;
+		if (hasOwnEndToEndId(ee)) return null;
 		if (ee.getRmtInf()==null) return null;
 		List<StructuredRemittanceInformation7> strds = ee.getRmtInf().getStrd();
 		if (strds==null || strds.size()<2) return null;
@@ -751,10 +1085,22 @@ public class CAMT54PaymentFactory {
 
 	/**
 	 * Creates one payment record for a transaction, or for one invoice's part
-	 * of a multi-invoice transaction (partRef/partAmount set).
+	 * of a multi-invoice transaction (partAmount set).
 	 */
-	private void processTransactionPart(EntryTransaction2 ee, String partRef,
-			boolean partIsOcr, BigDecimal partAmount) {
+	private void processTransactionPart(EntryTransaction2 ee, Resolution res,
+			BigDecimal partAmount) {
+
+		TransactionParty2 trp = ee.getRltdPties();
+		if (trp==null && res.invoiceNo==null && res.orderNo==null) {
+			// Settlements without related parties (card acquirer payouts).
+			// They have never produced a payment record: the missing parties
+			// used to end the processing of the whole entry with an
+			// exception. Skipped on purpose now, the rest of the entry is
+			// read.
+			paymentFactory.getLogger().info("Skipping transaction without related parties and without a reference of ours"
+					+ (res.description!=null && res.description.length()>0 ? " (" + res.description + ")" : ""));
+			return;
+		}
 
 		// This record is used to comply with previous jasper reports.
 		LbPayment lbPayment = new LbPayment();
@@ -762,32 +1108,24 @@ public class CAMT54PaymentFactory {
 		PaymentExtendedRecord rec = new PaymentExtendedRecord();
 		rec.setBankAccountPtr(ba);
 
-		if (partRef != null) {
-			rec.setInvoiceNo(partRef);
-			if (partIsOcr) {
-				rec.setPaymentReference(partRef);
-			}
-		} else {
-			setInvoiceReferenceFromTransaction(rec, ee);
-
-			// Cyberphoto: web/Swish payments carry the order number in
-			// EndToEndId rather than an invoice number. Setting it as order
-			// no as well lets the fallback matching in PaymentFactory look up
-			// the invoice via the order. Only EndToEndId references qualify -
-			// remittance-block references are third-party numbers that can
-			// collide with unrelated order numbers.
-			String e2e = ee.getRefs()!=null ? ee.getRefs().getEndToEndId() : null;
-			if (e2e!=null && e2e.equals(rec.getInvoiceNo())) {
-				rec.setOrderNo(e2e);
-			}
+		rec.setInvoiceNo(res.invoiceNo);
+		rec.setOrderNo(res.orderNo);
+		if (res.paymentReference!=null) {
+			rec.setPaymentReference(res.paymentReference);
+		}
+		ProprietaryReference1 theirRef = ee.getRefs()!=null ? ee.getRefs().getPrtry() : null;
+		if (theirRef!=null && partAmount==null) {
+			rec.setBpInvoiceNo(theirRef.getRef());
 		}
 
-		// Records without a usable reference (aggregator payouts, bank
-		// charges, foreign refs) can never match - report them, but keep them
-		// out of the dry-run safety-valve ratio.
-		if (rec.getInvoiceNo()==null || !isUsableReference(rec.getInvoiceNo())) {
-			rec.setNoMatchExpected(true);
-		}
+		// Records without anything of ours to match on (aggregator payouts,
+		// bank charges, foreign refs) can never match - report them, but keep
+		// them out of the dry-run safety-valve ratio.
+		rec.setNoMatchExpected(res.noMatchExpected);
+
+		// A prepaid order has no invoice to match. PaymentFactory completes
+		// the payment on the order all the same.
+		if (res.prepaidOrder) rec.setForceComplete(true);
 
 		if (partAmount != null) {
 			rec.setCurrency(ee.getAmtDtls().getTxAmt().getAmt().getCcy());
@@ -806,24 +1144,23 @@ public class CAMT54PaymentFactory {
 		}
 
 		// Check invoice
-		MInvoice invoice = new Query(
-				Env.getCtx(),
-				MInvoice.Table_Name,
-				"AD_Client_ID=? AND DocumentNo=? AND IsSoTrx='Y'",
-				trxName).setParameters(
-				new Object[] {
-						Env.getAD_Client_ID(Env.getCtx()),
-						rec.getInvoiceNo() }).firstOnly();
+		MInvoice invoice = res.invoice;
 
 		if (invoice != null) {
 			rec.setInvoice(invoice);
 			rec.setBPartner(new MBPartner(Env.getCtx(),
 					invoice.getC_BPartner_ID(), trxName));
 		} else {
-			paymentFactory.getLogger().warning("Can't match invoice " + rec.getInvoiceNo());
+			if (res.bpartner != null) {
+				rec.setBPartner(res.bpartner);
+			}
+			if (rec.getInvoiceNo() != null) {
+				paymentFactory.getLogger().warning("Can't match invoice " + rec.getInvoiceNo());
+			}
 		}
 
-		rec.setDescription(rec.getInvoiceNo());
+		rec.setDescription(res.description!=null && res.description.length()>0
+				? res.description : rec.getInvoiceNo());
 		rec.setTransaction(lbPayment);
 
 		lbPayment.setAmount(rec.getOrderSum());
@@ -833,30 +1170,37 @@ public class CAMT54PaymentFactory {
 		// file.
 		paymentFactory.setTrxDate(rec.getTrxDate());
 
-		TransactionParty2 trp = ee.getRltdPties();
-		PartyIdentification32 pid = trp.getDbtr();
-		if (pid!=null) {
-			rec.setName(pid.getNm());
-			lbPayment.setDstName(pid.getNm());
-		}
-
-		CashAccount16 rcptAcct = trp.getCdtrAcct();
-		if (rcptAcct!=null) {
-			AccountIdentification4Choice acctId = rcptAcct
-					.getId();
-			String rcptAcctStr;
-			String iban = acctId.getIBAN();
-			if (iban == null) {
-
-				GenericAccountIdentification1 ai = acctId
-						.getOthr();
-				rcptAcctStr = ai.getId();
-
-			} else {
-				rcptAcctStr = iban;
+		if (trp!=null) {
+			PartyIdentification32 pid = trp.getDbtr();
+			if (pid!=null) {
+				rec.setName(pid.getNm());
+				lbPayment.setDstName(pid.getNm());
 			}
-			rec.setBankAccount(rcptAcctStr);
+
+			CashAccount16 rcptAcct = trp.getCdtrAcct();
+			if (rcptAcct!=null) {
+				AccountIdentification4Choice acctId = rcptAcct
+						.getId();
+				String rcptAcctStr;
+				String iban = acctId.getIBAN();
+				if (iban == null) {
+
+					GenericAccountIdentification1 ai = acctId
+							.getOthr();
+					rcptAcctStr = ai.getId();
+
+				} else {
+					rcptAcctStr = iban;
+				}
+				rec.setBankAccount(rcptAcctStr);
+			}
 		}
+
+		paymentFactory.getLogger().info("Transaction " + rec.getOrderSum() + " " + rec.getCurrency()
+				+ (rec.getName()!=null ? " from " + rec.getName() : "") + ": " + res.how
+				+ (res.invoiceNo!=null ? ", invoice " + res.invoiceNo : "")
+				+ (res.orderNo!=null ? ", order " + res.orderNo : "")
+				+ (res.prepaidOrder ? ", prepayment of the order" : ""));
 
 		boolean arCreditMemo = false;
 		// Check document type
