@@ -266,7 +266,7 @@ public class LbPaymentTableModel extends AbstractTableModel {
             case COL_OCRREF:    if (row.getInvoice().get_Value("IsOCR")!=null && ((Boolean)row.getInvoice().get_Value("IsOCR")).booleanValue()) {
             						return(row.getInvoice().get_ValueAsString("OCR"));
             					} else {
-            						return(row.getInvoice().get_ValueAsString("BPDocumentNo"));
+            						return(row.getPayeeInvoiceNo());
             					}
             case COL_DSTACCT:	return(row.dstAcct);
             case COL_INVDATE:   return(row.getInvoice().getDateInvoiced());

@@ -215,7 +215,7 @@ public class Iso20022Helper {
 		MInvoice invoice = lpr.getInvoice();		
         boolean isOCR = invoice.get_Value("isOCR")!=null && "true".equalsIgnoreCase(invoice.get_ValueAsString("isOCR"));
         String OCR = (String)invoice.get_Value("OCR"); 				    // OCR reference
-        String BPInvoiceNo = (String)invoice.get_Value("BPDocumentNo");		// Invoice number if not OCR
+        String BPInvoiceNo = lpr.getPayeeInvoiceNo();						// Invoice number if not OCR
 
     	StructuredRemittanceInformation7 strd = new StructuredRemittanceInformation7();
     	

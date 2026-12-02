@@ -114,6 +114,21 @@ public class LbPaymentRow {
 		this.invoice = invoice;
 	}
 
+	/**
+	 * The invoice number the payee gets when the invoice has no OCR number:
+	 * the payee's own number (BPDocumentNo). A customer credit memo paid out
+	 * to the customer has none, there our document number is the number the
+	 * customer knows it by. The bank rejects a payment without a number.
+	 */
+	public String getPayeeInvoiceNo() {
+		MInvoice invoice = getInvoice();
+		String invoiceNo = (String)invoice.get_Value("BPDocumentNo");
+		if ((invoiceNo==null || invoiceNo.trim().length()==0) && invoice.isSOTrx()) {
+			invoiceNo = invoice.getDocumentNo();
+		}
+		return invoiceNo;
+	}
+
 	public MBPartner getBpartner() {
 		if (bpartner==null && bpartner_ID>0) {
 			bpartner = new MBPartner(Env.getCtx(), bpartner_ID, null);
